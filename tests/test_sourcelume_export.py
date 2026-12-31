@@ -17,6 +17,7 @@
 
 """``frontrange provenance sourcelume``: Sourcelume records from an exported bundle."""
 
+import hashlib
 import json
 import shutil
 import socket
@@ -29,7 +30,7 @@ from frontrange.config import model_recipe
 from frontrange.data import SequenceReader
 from frontrange.export import export_checkpoint
 from frontrange.prepare import prepare_splits
-from frontrange.provenance import build_bundle_manifest
+from frontrange.provenance import build_bundle_manifest, make_record
 from frontrange.tokenizer import TinyWordLevelTokenizer
 from frontrange.train import train
 
@@ -60,12 +61,12 @@ def _corpus(path, shift):
     return path
 
 
-def _exported_bundle(root, source_ids):
-    """Train a tiny model on two files plus one validation file and export it."""
+def _exported_bundle(root, source_ids, *, validation_shifts=(13,)):
+    """Train a tiny model on two files with separate validation inputs and export it."""
     prepare_splits(
         root / "prepared",
         train_path=[_corpus(root / "a.jsonl", 0), _corpus(root / "b.jsonl", 7)],
-        validation_path=_corpus(root / "v.jsonl", 13),
+        validation_path=[_corpus(root / f"v{i}.jsonl", shift) for i, shift in enumerate(validation_shifts)],
         tokenizer=TinyWordLevelTokenizer(),
         context_length=32,
         source_descriptors=[{"source_id": name, "source": f"https://example.org/{name}"} for name in source_ids],
@@ -179,6 +180,16 @@ def test_an_uncounted_source_gets_a_record_but_no_training_entry(bundle, tmp_pat
     assert held_out not in [entry["dataset"] for entry in _record(tmp_path, "model")["trainingData"]]
 
 
+def test_repeated_validation_input_stays_out_of_training_data(tmp_path):
+    bundle = _exported_bundle(tmp_path, ["fx:a", "fx:a", "fx:v", "fx:v"], validation_shifts=(13, 13))
+    datasets = [_dataset_file(tmp_path, "train", "fx:a"), _dataset_file(tmp_path, "held-out", "fx:v")]
+
+    assert _export(bundle, tmp_path, datasets) == 0
+    assert _record(tmp_path, "held-out")["identifier"] == "fx:v"
+    train_id = _record(tmp_path, "train")["id"]
+    assert _record(tmp_path, "model")["trainingData"] == [{"dataset": train_id, "tokens": 744}]
+
+
 @pytest.mark.parametrize("overrides, message", [
     ({"source_id": "fx:unknown"}, "fx:unknown"),
     ({"source_id": None}, "source_id"),
@@ -208,12 +219,56 @@ def test_names_the_dataset_file_with_an_unknown_key(bundle, tmp_path, capsys):
     assert "corpus-a.json: unknown Sourcelume metadata: licence" in capsys.readouterr().err
 
 
-def test_rejects_a_source_id_shared_by_several_inputs(tmp_path, capsys):
-    shared = _exported_bundle(tmp_path, ["fx:a", "fx:b", "fx:a"])
+def test_sharded_dataset_has_one_training_entry_and_one_digest_per_file(tmp_path):
+    bundle = _exported_bundle(tmp_path, ["fx:corpus", "fx:corpus", "fx:v"])
+    urls = {
+        hashlib.sha256((tmp_path / name).read_bytes()).hexdigest(): f"https://example.org/{name}"
+        for name in ("a.jsonl", "b.jsonl")
+    }
+    dataset = _dataset_file(tmp_path, "corpus", "fx:corpus", contentUrls=urls)
+    assert _export(bundle, tmp_path, [dataset]) == 0
+
+    corpus = _record(tmp_path, "corpus")
+    training = _record(tmp_path, "model")
+    assert _schema_errors(corpus, "sourcelume-0.0.1.schema.json") == []
+    assert _schema_errors(training, "sourcelume-training-0.0.1.schema.json") == []
+    assert corpus["distribution"] == [
+        {"sha256": digest, "contentUrl": urls[digest]} for digest in sorted(urls)
+    ]
+    assert training["trainingData"] == [{"dataset": corpus["id"], "tokens": 744}]
+
+
+@pytest.mark.parametrize("validation_shift", [13, 0], ids=["distinct-files", "identical-files"])
+def test_rejects_a_source_id_shared_by_training_and_validation(tmp_path, capsys, validation_shift):
+    shared = _exported_bundle(tmp_path, ["fx:a", "fx:b", "fx:a"], validation_shifts=(validation_shift,))
 
     assert _export(shared, tmp_path, _both_datasets(tmp_path)) == 2
 
     assert "several inputs share the source_id fx:a" in capsys.readouterr().err
+    assert not (tmp_path / "records").exists()
+
+
+@pytest.mark.parametrize("validation", [
+    None, {}, {"source_document_counts": {}},
+    {"source_document_counts": {"fx:v": 1}, "source_target_counts": {"fx:a": 1}},
+])
+def test_missing_or_conflicting_validation_evidence_rejects_grouping(tmp_path, capsys, validation):
+    inputs = [make_record("input", {"source_id": "fx:a", "content_sha256": c * 64}) for c in "ab"]
+    prep = make_record("preparation", {
+        "sources": [item["id"] for item in inputs], "tokenizer": {}, "settings": {},
+        "split": "train+validation",
+        "splits": {"train": {"source_document_counts": {"fx:a": 2}}, "validation": validation},
+    })
+    run = make_record("run", {
+        "run_id": "run", "status": "completed", "segments": [],
+        "input_records": [r["id"] for r in [*inputs, prep]],
+        "actual_target_accounting": {"source_target_counts": {"fx:a": 2}},
+    })
+    build_bundle_manifest(tmp_path / "bundle", records=[*inputs, prep, run])
+    dataset = _dataset_file(tmp_path, "corpus", "fx:a", origin="https://example.org/a")
+    assert _export(tmp_path / "bundle", tmp_path, [dataset]) == 2
+    assert "training-only" in capsys.readouterr().err
+    assert not (tmp_path / "records").exists()
 
 
 def test_rejects_a_modified_bundle(bundle, tmp_path, capsys):

@@ -165,12 +165,66 @@ def _check_one_claim_per_source(claims: Sequence[_DatasetClaim]) -> None:
         claimed_by[claim.source_id] = claim.path.name
 
 
+def _can_group_inputs(records: Sequence[Mapping[str, Any]], inputs: Sequence[Mapping[str, Any]]) -> bool:
+    """Group training shards or repeated references to one validation input."""
+    run = next(r for r in records if r["type"] == "run")
+    refs = run.get("input_records", [])
+    if not isinstance(refs, list):
+        return False
+    # Identical inputs share a stored record but the run retains both references.
+    if len(inputs) == 1 and refs.count(inputs[0]["id"]) <= 1:
+        return True
+
+    preparations = [r for r in records if r["type"] == "preparation" and r["id"] in refs]
+    if len(preparations) != 1:
+        return False
+    prep = preparations[0]
+    sources = prep.get("sources")
+    if not isinstance(sources, list) or not all(isinstance(ref, str) for ref in refs + sources):
+        return False
+    input_ids = {r["id"] for r in inputs}
+    if not input_ids.issubset(refs) or not input_ids.issubset(sources):
+        return False
+    source_id = inputs[0]["source_id"]
+    splits = _source_splits(prep, source_id)
+    if splits == {"validation"}:
+        return len(inputs) == 1 and source_id not in _token_counts(records)
+    return splits == {"train"}
+
+
+def _source_splits(prep: Mapping[str, Any], source_id: str) -> set[str]:
+    """Return no splits if the preparation evidence is incomplete or inconsistent."""
+    splits = prep.get("splits")
+    if not isinstance(splits, dict) or prep["split"] not in ("train", "train+validation"):
+        return set()
+    if splits.keys() != set(prep["split"].split("+")):
+        return set()
+
+    used_in = set()
+    for split, info in splits.items():
+        if not isinstance(info, dict):
+            return set()
+        documents = info.get("source_document_counts")
+        targets = info.get("source_target_counts", {})
+        if not isinstance(documents, dict) or not documents:
+            return set()
+        # Dropping an incomplete tail can leave a document source without targets.
+        if not isinstance(targets, dict) or not targets.keys() <= documents.keys():
+            return set()
+        if source_id in documents:
+            used_in.add(split)
+    return used_in
+
+
 def _dataset_record(records: Sequence[Mapping[str, Any]], claim: _DatasetClaim) -> MappingResult:
     matches = [r for r in records if r.get("type") == "input" and r.get("source_id") == claim.source_id]
     if not matches:
         raise ValueError(f"{claim.path.name}: the bundle has no input with source_id {claim.source_id}")
-    if len(matches) > 1:
-        raise ValueError(f"{claim.path.name}: several inputs share the source_id {claim.source_id}")
+    if not _can_group_inputs(records, matches):
+        raise ValueError(
+            f"{claim.path.name}: several inputs share the source_id {claim.source_id} "
+            "and cannot be identified as training-only shards"
+        )
     try:
         return to_sourcelume(matches, claim.metadata)
     except ValueError as error:
