@@ -34,8 +34,9 @@ The exact upstream version is therefore pinned to `0.0.1` in
 new mapping decision.
 
 `to_sourcelume(records, metadata)` builds one dataset `ProvenanceRecord` from
-exactly one input dataset record. Input records of imported models are not
-datasets and are ignored.
+one or more inputs with the same `source_id`. Imported models are ignored.
+For multiple inputs, `origin` and `added` default to the recorded values only
+when all inputs agree. Supply any missing values in the dataset metadata.
 
 | Sourcelume field | Source |
 | --- | --- |
@@ -43,7 +44,7 @@ datasets and are ignored.
 | `origin` | `input.source`, unless it is the `local-file` placeholder |
 | `added` | `input.acquired_at` |
 | `created` | metadata, defaulting to the time of the export |
-| `distribution` | `contentUrl` from the metadata with `input.content_sha256` |
+| `distribution` | `contentUrl` for a single file or `contentUrls` keyed by recorded `input.content_sha256` |
 | `name`, `license`, `creator`, `contentCreated`, `custodyChain`, and optional fields | metadata only |
 | `inLanguage`, `wasDerivedFrom` (optional lists) | metadata only; language tags and dataset IRIs are never inferred |
 
@@ -55,7 +56,7 @@ publish it. Values are not checked for format. An optional field left empty
 `trainingData` entries.
 
 Local records are not embedded. `source_revision`, `selection` and `terms` are
-reported as lossy, as is `content_sha256` when no `contentUrl` is given.
+reported as lossy, as is `content_sha256` when no file URLs are given.
 Preparation, run, policy and signature evidence has no place in a dataset
 record.
 
@@ -95,7 +96,7 @@ evidence is reported as unsupported rather than silently discarded.
 
 ## Command
 
-After training and export, this writes one record per input file. It works
+After training and export, this writes one record per metadata file. It works
 offline and publishes nothing.
 
 ```bash
@@ -115,7 +116,7 @@ frontrange provenance sourcelume ./export \
 }
 ```
 
-Each dataset file names one input of the bundle by `source_id` and holds the
+Each dataset file names one logical dataset by `source_id` and holds the
 claims about it. `phase` goes into the model's `trainingData` entry; all other
 keys are the dataset metadata described above.
 
@@ -155,10 +156,35 @@ has to supply `identifier`, `origin` and `added`. With `disclosure` set to
 - Value types are not checked here. Validate the records against the
   specification before publishing.
 
-A `source_id` can have only one dataset file, and it has to belong to exactly one
-input of the bundle. A dataset file is therefore rejected for a dataset spread
-over several input files, or for an ID that training and validation data share;
-give each file its own ID. `share` is not supported.
+### A dataset split across training files
+
+Give the training files the same `source_id` at preparation time and pass one
+`--dataset` metadata file for that ID. The command checks that the run and its
+preparation reference the files and that the ID occurs only in the training
+split. Use a separate ID for validation. The model references the dataset once
+with the run's total consumed targets for that ID. `share` is not supported.
+
+To include file checksums, add a `contentUrls` object to the dataset metadata.
+Map each distinct recorded `content_sha256` to its own download URL. For example,
+two files would use this field in place of `contentUrl`.
+
+```json
+{
+  "contentUrls": {
+    "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa": "https://example.org/part-1.jsonl",
+    "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb": "https://example.org/part-2.jsonl"
+  }
+}
+```
+
+Use the digests from the bundle's input records. The export rejects missing or
+unknown digests and duplicate URLs. Omit both URL fields to keep file details
+local. The dataset record then omits `distribution`.
+
+For offline verification with `sourcelume verify`, give each file a distinct
+decoded URL path. The verifier ignores the host and query string when matching
+local files, so `/download?file=a` and `/download?file=b` both map to `download`.
+Use paths such as `/files/a.jsonl` and `/files/b.jsonl` instead.
 
 Sourcelume record IRIs use `urn:frontrange:<sha256>` over the record content
 without `id` and `created`, so corrected claims get a new IRI.

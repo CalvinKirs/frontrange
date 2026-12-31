@@ -41,7 +41,7 @@ SOURCELUME_CONTEXT = "https://sourcelume.apache.org/context/0.0.1/sourcelume.jso
 _REQUIRED = ("identifier", "name", "license", "creator", "created", "added", "contentCreated", "origin", "custodyChain")
 _OPTIONAL = (
     "version", "licenseScope", "licenseNote", "licenseCategory", "licenseHistory", "contentCreatedEnd", "contentUrl",
-    "inLanguage", "wasDerivedFrom",
+    "contentUrls", "inLanguage", "wasDerivedFrom",
 )
 _TRAINING_REQUIRED = ("identifier", "name", "creator", "created", "disclosure")
 _TRAINING_OPTIONAL = ("version", "note", "trainingData", "contentUrls")
@@ -74,13 +74,24 @@ def _without_empty(values: Mapping[str, Any]) -> dict[str, Any]:
     return {key: value for key, value in values.items() if value not in (None, "", [])}
 
 
-def to_sourcelume(records: Iterable[Mapping[str, Any]], metadata: Mapping[str, Any] | None = None) -> MappingResult:
-    """Describe the one input dataset in ``records`` as a Sourcelume ``ProvenanceRecord``.
+def _shard_distribution(inputs: list[Mapping[str, Any]], urls: Any) -> list[dict[str, str]]:
+    """Bind URLs to recorded bytes without relying on the order of input records."""
+    if not all(isinstance(item.get("content_sha256"), str) for item in inputs):
+        raise ValueError("each recorded content_sha256 must be a string")
+    digests = {item["content_sha256"] for item in inputs}
+    if not isinstance(urls, dict) or set(urls) != digests:
+        raise ValueError("contentUrls must map each recorded content_sha256 to a URL")
+    if not all(isinstance(url, str) and url.strip() for url in urls.values()) or len(set(urls.values())) != len(urls):
+        raise ValueError("contentUrls must contain distinct, non-empty URLs")
+    return [{"contentUrl": urls[digest], "sha256": digest} for digest in sorted(digests)]
 
-    ``metadata`` supplies Sourcelume fields that the local evidence cannot, plus
-    ``contentUrl``, the address the dataset file can be fetched from.  Values are
-    passed through unchecked.  Required fields without a value are left out and
-    listed in ``missing_fields``; such a record does not validate.
+
+def to_sourcelume(records: Iterable[Mapping[str, Any]], metadata: Mapping[str, Any] | None = None) -> MappingResult:
+    """Describe one logical dataset, including any shards sharing its source ID.
+
+    Metadata may supply a single ``contentUrl`` or a ``contentUrls`` map keyed by
+    the recorded file digests. Required fields without a value are left out
+    and listed in ``missing_fields``.
     """
     supplied = deepcopy(dict(metadata or {}))
     unknown = sorted(set(supplied) - set(_REQUIRED) - set(_OPTIONAL))
@@ -89,26 +100,35 @@ def to_sourcelume(records: Iterable[Mapping[str, Any]], metadata: Mapping[str, A
     datasets = [r for r in records if r.get("type") == "input" and not _is_model(r)]
     if not datasets:
         raise ValueError("Sourcelume dataset mapping requires at least one input record")
-    if len(datasets) > 1:
-        raise ValueError(f"Sourcelume dataset mapping needs exactly one input dataset record, got {len(datasets)}")
-    record = datasets[0]
-    source = record.get("source")
-    source_id = record.get("source_id")
-    values = {
+
+    def shared(key: str) -> Any:
+        value = datasets[0].get(key)
+        return value if all(item.get(key) == value for item in datasets) else None
+
+    source_id = shared("source_id")
+    if len(datasets) > 1 and not source_id:
+        raise ValueError("Sourcelume dataset mapping needs exactly one source_id")
+    source = shared("source")
+    values = _without_empty({
         # "local:<content hash>" is what prepare_splits assigns without a descriptor.
         "identifier": None if str(source_id).startswith("local:") else source_id,
         # "local-file" is the placeholder of prepare_splits, not an origin.
         "origin": None if source == "local-file" else source,
-        "added": record.get("acquired_at"),
+        "added": shared("acquired_at"),
         "created": datetime.now(timezone.utc).replace(microsecond=0).isoformat(),
         **supplied,
-    }
+    })
     content_url = values.pop("contentUrl", None)
+    content_urls = values.pop("contentUrls", None)
+    if content_url and (len(datasets) > 1 or content_urls is not None):
+        raise ValueError("contentUrl is for one file only and cannot be combined with contentUrls")
     payload: dict[str, Any] = {"@context": SOURCELUME_CONTEXT, "type": "ProvenanceRecord"}
-    payload.update(_without_empty(values))
+    payload.update(values)
     lossy = ["source_revision", "selection", "terms", "rights", "evidence_state", "private_evidence"]
-    if content_url and record.get("content_sha256"):
-        payload["distribution"] = [{"contentUrl": content_url, "sha256": record["content_sha256"]}]
+    if content_urls is not None:
+        payload["distribution"] = _shard_distribution(datasets, content_urls)
+    elif content_url and datasets[0].get("content_sha256"):
+        payload["distribution"] = [{"contentUrl": content_url, "sha256": datasets[0]["content_sha256"]}]
     else:
         lossy.append("content_sha256")
         if content_url:

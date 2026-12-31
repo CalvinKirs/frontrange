@@ -111,6 +111,49 @@ def test_one_record_describes_one_dataset():
         to_sourcelume([dataset(), dataset(source_id="other")])
 
 
+def test_shard_order_does_not_select_an_origin_or_acquisition_time():
+    a = dataset(source="https://example.org/a", acquired_at="2026-01-01T00:00:00Z")
+    b = dataset(source="https://example.org/b", acquired_at="2026-01-02T00:00:00Z", content_sha256="b" * 64)
+    draft = to_sourcelume([a, b])
+    assert {"origin", "added"} <= set(draft.missing_fields)
+    assert "distribution" not in draft.payload
+    assert "content_sha256" in draft.lossy_fields
+
+    urls = {"a" * 64: "https://example.org/a", "b" * 64: "https://example.org/b"}
+    claims = {**METADATA, "origin": "https://example.org/data", "contentUrls": urls}
+    first = to_sourcelume([a, b], claims)
+    second = to_sourcelume([b, a], {**claims, "contentUrls": dict(reversed(urls.items()))})
+    assert first.missing_fields == ()
+    assert "content_sha256" not in first.lossy_fields
+    assert first.payload["id"] == second.payload["id"]
+
+
+@pytest.mark.parametrize("empty", [None, "", []])
+def test_empty_content_urls_are_omitted(empty):
+    inputs = [dataset(), dataset(content_sha256="b" * 64)]
+    result = to_sourcelume(inputs, {"contentUrls": empty})
+    assert "distribution" not in result.payload
+    assert "content_sha256" in result.lossy_fields
+
+
+@pytest.mark.parametrize("claims", [
+    {"contentUrl": "https://example.org/one"},
+    {"contentUrls": {"a" * 64: "https://example.org/a"}},
+    {"contentUrls": {"a" * 64: "https://example.org/a", "c" * 64: "https://example.org/c"}},
+    {"contentUrls": {"a" * 64: "https://example.org/a", "b" * 64: "https://example.org/a"}},
+    {"contentUrls": {"a" * 64: "https://example.org/a", "b" * 64: ""}},
+])
+def test_shard_urls_must_match_all_recorded_digests(claims):
+    with pytest.raises(ValueError, match="contentUrl"):
+        to_sourcelume([dataset(), dataset(content_sha256="b" * 64)], claims)
+
+
+def test_shard_digest_must_be_a_string():
+    urls = {"a" * 64: "https://example.org/a"}
+    with pytest.raises(ValueError, match="content_sha256"):
+        to_sourcelume([dataset(), dataset(content_sha256=[])], {"contentUrls": urls})
+
+
 def test_an_imported_model_is_not_a_dataset():
     with pytest.raises(ValueError, match="at least one input record"):
         to_sourcelume([dataset(source_type="pretrained_model")])
