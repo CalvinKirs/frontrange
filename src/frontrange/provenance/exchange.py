@@ -39,11 +39,14 @@ SOURCELUME_VERSION = "0.0.1"
 SOURCELUME_CONTEXT = "https://sourcelume.apache.org/context/0.0.1/sourcelume.jsonld"
 
 _REQUIRED = ("identifier", "name", "license", "creator", "created", "added", "contentCreated", "origin", "custodyChain")
-_OPTIONAL = ("version", "licenseScope", "licenseNote", "licenseCategory", "licenseHistory", "contentCreatedEnd", "contentUrl")
+_OPTIONAL = (
+    "version", "licenseScope", "licenseNote", "licenseCategory", "licenseHistory", "contentCreatedEnd", "contentUrl",
+    "inLanguage", "wasDerivedFrom",
+)
 _TRAINING_REQUIRED = ("identifier", "name", "creator", "created", "disclosure")
 _TRAINING_OPTIONAL = ("version", "note", "trainingData", "contentUrls")
-_TRAINING_ENTRY_KEYS = {"source_id", "dataset", "phase", "share"}
-_TRAINING_PUBLIC_ENTRY_KEYS = {"dataset", "phase", "share"}
+_TRAINING_ENTRY_KEYS = {"source_id", "dataset", "phase", "share", "inLanguage"}
+_TRAINING_PUBLIC_ENTRY_KEYS = {"dataset", "phase", "share", "inLanguage"}
 _TRAINING_LOSSY = (
     "local_record_ids", "run_status", "cumulative_counters", "committed_targets",
     "requested_budget", "software", "config_sha256", "evidence_state",
@@ -64,6 +67,11 @@ class MappingResult:
 
 def _is_model(record: Mapping[str, Any]) -> bool:
     return record.get("source_type") == "pretrained_model"
+
+
+def _without_empty(values: Mapping[str, Any]) -> dict[str, Any]:
+    """Drop fields nobody stated: Sourcelume omits them rather than accepting an empty value."""
+    return {key: value for key, value in values.items() if value not in (None, "", [])}
 
 
 def to_sourcelume(records: Iterable[Mapping[str, Any]], metadata: Mapping[str, Any] | None = None) -> MappingResult:
@@ -97,7 +105,7 @@ def to_sourcelume(records: Iterable[Mapping[str, Any]], metadata: Mapping[str, A
     }
     content_url = values.pop("contentUrl", None)
     payload: dict[str, Any] = {"@context": SOURCELUME_CONTEXT, "type": "ProvenanceRecord"}
-    payload.update({key: value for key, value in values.items() if value not in (None, "", [])})
+    payload.update(_without_empty(values))
     lossy = ["source_revision", "selection", "terms", "rights", "evidence_state", "private_evidence"]
     if content_url and record.get("content_sha256"):
         payload["distribution"] = [{"contentUrl": content_url, "sha256": record["content_sha256"]}]
@@ -133,10 +141,10 @@ def to_sourcelume_training(
     if unknown:
         raise ValueError(f"unknown Sourcelume training metadata: {', '.join(unknown)}")
     disclosure = supplied.get("disclosure")
-    training_data = supplied.pop("trainingData", [])
+    training_data = supplied.pop("trainingData", None) or []
     if disclosure == "undisclosed" and training_data:
         raise ValueError("undisclosed disclosure must omit trainingData")
-    content_urls = supplied.pop("contentUrls", {})
+    content_urls = supplied.pop("contentUrls", None) or {}
     local_records = list(records)
     runs = [record for record in local_records if record.get("type") == "run"]
     if len(runs) != 1:
@@ -182,7 +190,7 @@ def to_sourcelume_training(
             raise ValueError(f"source_id not referenced by run: {source_id}")
         if source_id not in counts:
             raise ValueError(f"no target count for source_id: {source_id}")
-        entry = {key: value for key, value in item.items() if key in _TRAINING_PUBLIC_ENTRY_KEYS}
+        entry = _without_empty({key: value for key, value in item.items() if key in _TRAINING_PUBLIC_ENTRY_KEYS})
         entry["tokens"] = counts[source_id]
         entries.append(entry)
     entries.sort(key=canonical_bytes)
@@ -205,7 +213,7 @@ def to_sourcelume_training(
         **supplied,
     }
     payload: dict[str, Any] = {"@context": SOURCELUME_CONTEXT, "type": "TrainingProvenanceRecord"}
-    payload.update({key: value for key, value in values.items() if value not in (None, "", [])})
+    payload.update(_without_empty(values))
     files = {item["path"]: item for item in manifest.get("files", [])}
     unknown_files = sorted(set(content_urls) - set(files))
     if unknown_files:

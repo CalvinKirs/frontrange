@@ -18,7 +18,7 @@
 """Sourcelume training records produced from local run evidence.
 
 The schema copy in tests/data is unchanged from apache/sourcelume-spec at
-23d93d7.
+81d30e8.
 """
 
 import json
@@ -421,3 +421,55 @@ def test_training_data_order_does_not_change_the_record_identity():
 def test_exchange_record_keeps_training_missing_fields():
     result = exchange.to_sourcelume_training(records(), {"disclosure": "partial"}, manifest=MANIFEST)
     assert exchange.exchange_record(result)["missing_fields"] == list(result.missing_fields)
+
+
+def test_a_training_entry_can_name_the_languages_of_its_slice():
+    import jsonschema
+
+    entries = [{**METADATA["trainingData"][0], "inLanguage": ["da"]}, METADATA["trainingData"][1]]
+    result = exchange.to_sourcelume_training(records(), {**METADATA, "trainingData": entries}, manifest=MANIFEST)
+
+    assert [entry.get("inLanguage") for entry in result.payload["trainingData"]] == [["da"], None]
+    validator = jsonschema.Draft202012Validator(
+        json.loads(SCHEMA.read_text()), format_checker=jsonschema.Draft202012Validator.FORMAT_CHECKER,
+    )
+    assert [error.message for error in validator.iter_errors(result.payload)] == []
+
+
+def test_empty_optional_entry_values_are_omitted():
+    import jsonschema
+
+    bare = [{key: entry[key] for key in ("source_id", "dataset")} for entry in METADATA["trainingData"]]
+    empty = [{**bare[0], "phase": None, "share": "", "inLanguage": []}, bare[1]]
+
+    result = exchange.to_sourcelume_training(records(), {**METADATA, "trainingData": empty}, manifest=MANIFEST)
+
+    assert result.payload["trainingData"] == [
+        {"dataset": DATASET_A, "tokens": 25},
+        {"dataset": DATASET_B, "tokens": 75},
+    ]
+    omitted = exchange.to_sourcelume_training(records(), {**METADATA, "trainingData": bare}, manifest=MANIFEST)
+    assert result.payload["id"] == omitted.payload["id"]
+    validator = jsonschema.Draft202012Validator(
+        json.loads(SCHEMA.read_text()), format_checker=jsonschema.Draft202012Validator.FORMAT_CHECKER,
+    )
+    assert [error.message for error in validator.iter_errors(result.payload)] == []
+
+
+def test_a_zero_share_is_a_statement_and_is_kept():
+    entries = [{**METADATA["trainingData"][0], "share": 0}, METADATA["trainingData"][1]]
+
+    result = exchange.to_sourcelume_training(records(), {**METADATA, "trainingData": entries}, manifest=MANIFEST)
+
+    assert result.payload["trainingData"][0]["share"] == 0
+
+
+@pytest.mark.parametrize("empty", [None, "", []])
+def test_empty_training_data_and_content_urls_mean_not_stated(empty):
+    metadata = {**METADATA, "disclosure": "undisclosed", "trainingData": empty, "contentUrls": empty}
+
+    result = exchange.to_sourcelume_training(records(), metadata, manifest=MANIFEST)
+
+    assert result.missing_fields == ()
+    assert "trainingData" not in result.payload
+    assert "distribution" not in result.payload
