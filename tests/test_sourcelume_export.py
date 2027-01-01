@@ -244,7 +244,7 @@ def test_rejects_a_source_id_shared_by_training_and_validation(tmp_path, capsys,
 
     assert _export(shared, tmp_path, _both_datasets(tmp_path)) == 2
 
-    assert "several inputs share the source_id fx:a" in capsys.readouterr().err
+    assert "cannot identify source_id fx:a as training-only shards" in capsys.readouterr().err
     assert not (tmp_path / "records").exists()
 
 
@@ -435,3 +435,61 @@ def test_rejects_false_content_urls(bundle, tmp_path, capsys):
     assert _export(bundle, tmp_path, _both_datasets(tmp_path), contentUrls=False) == 2
 
     assert "model.json: contentUrls must be an object" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize(
+    "accounting, message",
+    [
+        (None, "actual_target_accounting must be an object"),
+        ([], "actual_target_accounting must be an object"),
+        ({"source_target_counts": None}, "source_target_counts must be an object"),
+    ],
+)
+def test_rejects_unreadable_token_accounting(tmp_path, capsys, accounting, message):
+    handmade = tmp_path / "handmade"
+    handmade.mkdir()
+    (handmade / "config.json").write_text("{}", encoding="utf-8")
+    run = {"run_id": "r1", "status": "completed", "segments": [], "actual_target_accounting": accounting}
+    build_bundle_manifest(handmade, records=[make_record("run", run)])
+
+    assert _export(handmade, tmp_path, []) == 2
+
+    assert message in capsys.readouterr().err
+    assert not (tmp_path / "records").exists()
+
+
+@pytest.mark.parametrize("input_records", [None, 5, [["nested"]]])
+def test_rejects_unreadable_input_references(tmp_path, capsys, input_records):
+    handmade = tmp_path / "handmade"
+    handmade.mkdir()
+    (handmade / "config.json").write_text("{}", encoding="utf-8")
+    run = {"run_id": "r1", "status": "completed", "segments": [], "input_records": input_records}
+    build_bundle_manifest(handmade, records=[make_record("run", run)])
+
+    assert _export(handmade, tmp_path, []) == 2
+
+    assert "input_records must be a list of record IDs" in capsys.readouterr().err
+    assert not (tmp_path / "records").exists()
+
+
+@pytest.mark.parametrize("input_records", [None, 5, [["nested"]]])
+def test_blames_unreadable_input_references_on_the_bundle(tmp_path, capsys, input_records):
+    handmade = tmp_path / "handmade"
+    handmade.mkdir()
+    (handmade / "config.json").write_text("{}", encoding="utf-8")
+    corpus = make_record("input", {"source_id": "fx:a", "content_sha256": "a" * 64})
+    run = {"run_id": "r1", "status": "completed", "segments": [], "input_records": input_records}
+    build_bundle_manifest(handmade, records=[corpus, make_record("run", run)])
+    dataset = _dataset_file(tmp_path, "corpus", "fx:a", origin="https://example.org/a")
+
+    assert _export(handmade, tmp_path, [dataset], disclosure="partial") == 2
+
+    assert capsys.readouterr().err == "frontrange: error: input_records must be a list of record IDs\n"
+
+
+def test_treats_an_empty_content_urls_object_as_not_stated(bundle, tmp_path):
+    datasets = [_dataset_file(tmp_path, "corpus", "fx:a", contentUrls={})]
+
+    assert _export(bundle, tmp_path, datasets, disclosure="partial") == 0
+
+    assert "distribution" not in _record(tmp_path, "corpus")
