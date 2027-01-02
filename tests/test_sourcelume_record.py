@@ -21,13 +21,14 @@
 ``schema/0.0.1/sourcelume.schema.json`` from apache/sourcelume-spec at 81d30e8.
 """
 
+from io import BytesIO
 import json
 from pathlib import Path
 
 import pytest
 
-from frontrange.provenance.core import make_record
-from frontrange.provenance.exchange import exchange_record, preview_public, to_sourcelume, write_exchange
+from frontrange.provenance.core import DuplicateKeyError, make_record
+from frontrange.provenance.exchange import exchange_record, preview_public, publish, to_sourcelume, write_exchange
 
 pytestmark = pytest.mark.unit
 
@@ -165,6 +166,47 @@ def test_preview_and_file_export_take_the_same_metadata(tmp_path):
     assert preview.missing_fields == ("identifier", "origin")
     write_exchange([dataset()], tmp_path / "record.jsonld", METADATA)
     assert json.loads((tmp_path / "record.jsonld").read_text())["license"] == METADATA["license"]
+
+
+def _publish_http(tmp_path, monkeypatch, code, body):
+    path = tmp_path / "record.jsonld"
+    write_exchange([dataset()], path, METADATA)
+    reply = BytesIO(body)
+    reply.status = code
+    monkeypatch.setattr("frontrange.provenance.exchange.urlopen", lambda request, timeout: reply)
+    return publish(path, endpoint="https://example.org/records", dry_run=False)
+
+
+@pytest.mark.parametrize("code, body, expected", [
+    (200, b'{"recordStatus":"VALIDATED"}', "published"),
+    (201, b'{"recordStatus":"VALIDATED"}', "published"),
+    (201, b'{"recordStatus":"INCOMPLETE"}', "failed"),
+    (201, b"{}", "failed"),
+    (201, b"", "failed"),
+    (202, b'{"recordStatus":"VALIDATED"}', "failed"),
+])
+def test_publish_requires_registry_validation(tmp_path, monkeypatch, code, body, expected):
+    result = _publish_http(tmp_path, monkeypatch, code, body)
+    assert result["status"] == expected
+    assert result["response"] == (json.loads(body) if body else None)
+
+
+def test_publish_rejects_conflicting_registry_statuses(tmp_path, monkeypatch):
+    with pytest.raises(DuplicateKeyError, match="recordStatus"):
+        _publish_http(tmp_path, monkeypatch, 201, b'{"recordStatus":"INCOMPLETE","recordStatus":"VALIDATED"}')
+
+
+@pytest.mark.parametrize("response, expected", [
+    ({"recordStatus": "VALIDATED"}, "published"),
+    ({"recordStatus": "INCOMPLETE", "validationIssues": ["missing license"]}, "failed"),
+    ([], "failed"),
+])
+def test_publish_checks_custom_transport_response(tmp_path, response, expected):
+    path = tmp_path / "record.jsonld"
+    write_exchange([dataset()], path, METADATA)
+    result = publish(path, endpoint="https://example.org/records", dry_run=False, transport=lambda *_: response)
+    assert result["status"] == expected
+    assert result["response"] == response
 
 
 def test_a_content_derived_local_id_is_not_an_identifier():

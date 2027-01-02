@@ -32,7 +32,7 @@ from pathlib import Path
 from typing import Any, Callable, Iterable, Mapping
 from urllib.request import Request, urlopen
 
-from .core import SCHEMA_VERSION, canonical_bytes, make_record, record_identity
+from .core import SCHEMA_VERSION, canonical_bytes, make_record, parse_json, record_identity
 
 
 SOURCELUME_VERSION = "0.0.1"
@@ -299,7 +299,7 @@ def publish(
     dry_run: bool = True,
     transport: Callable[[str, Mapping[str, str], bytes], Any] | None = None,
 ) -> dict[str, Any]:
-    """Publish only when explicitly called; dry-run is the safe default."""
+    """Preview by default. Only a VALIDATED registry response confirms publication."""
     payload = Path(exchange_path).read_bytes()
     identity = record_identity(json.loads(payload))
     result = {"status": "preview" if dry_run else "pending", "endpoint": endpoint, "identity": identity, "payload_sha256": hashlib.sha256(payload).hexdigest()}
@@ -309,14 +309,18 @@ def publish(
     headers = {"Content-Type": "application/json", "Idempotency-Key": identity}
     if token:
         headers["Authorization"] = "Bearer [redacted]"
-    sender = transport
-    if sender is None:
+    if transport is not None:
+        response = transport(endpoint, headers, payload)
+    else:
         request = Request(endpoint, data=payload, headers={**headers, "Authorization": f"Bearer {token}"} if token else headers, method="POST")
-        with urlopen(request, timeout=30) as response:  # nosec B310 - endpoint is adopter-supplied and explicit
-            body = response.read()
-        return {**result, "status": "published", "response": json.loads(body) if body else None}
-    response = sender(endpoint, headers, payload)
-    return {**result, "status": "published", "response": response}
+        with urlopen(request, timeout=30) as reply:  # nosec B310 - endpoint is adopter-supplied and explicit
+            body = reply.read()
+            response = parse_json(body) if body else None
+            if reply.status not in (200, 201):
+                return {**result, "status": "failed", "response": response}
+    # The registry can store an INCOMPLETE record even on HTTP 201.
+    validated = isinstance(response, Mapping) and response.get("recordStatus") == "VALIDATED"
+    return {**result, "status": "published" if validated else "failed", "response": response}
 
 
 def exchange_record(result: MappingResult) -> dict[str, Any]:
