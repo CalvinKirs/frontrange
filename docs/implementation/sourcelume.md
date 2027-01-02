@@ -193,3 +193,11 @@ Both mappings report `lossy_fields`, `unsupported_fields`, and
 `missing_fields`; `write_exchange` writes the dataset payload. Schema and SHACL
 validation remain the publication gate. Publication needs an adopter endpoint,
 credentials, and an explicit command; no core workflow makes network requests.
+
+The Python helper `exchange.publish()` defaults to a local preview. With
+`dry_run=False`, it reports `published` only for HTTP 200 or 201 with
+`recordStatus` set to `VALIDATED`. An `INCOMPLETE` record or a missing
+status yields `failed` even on HTTP 201. Check `response` for validation
+details. Malformed JSON and duplicate keys raise a `ProvenanceError`.
+A custom `transport` handles HTTP errors and returns the decoded registry
+response for the same `recordStatus` check.
